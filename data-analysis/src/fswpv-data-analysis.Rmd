@@ -1,0 +1,776 @@
+```{r}
+rm(list = ls())
+library(tidyverse)
+library(data.table)
+library(ggplot2)
+library(BayesFactor)
+library(rstatix)
+library(lmerTest)
+```
+
+I'm doing the time point mess by hand - it's just too complicated to automate
+The raw files are already fixed
+
+```{r read data}
+files <- list.files(path = "../data/raw/2.0", pattern = "csv", full.names = T)
+list_dt <- lapply(files, fread)
+length(list_dt) # 52 subjects
+
+d0 <- rbindlist(list_dt, fill=TRUE)
+glimpse(d0)
+```
+
+```{r initial cleaning}
+feedback <- d0[current_part == "feedback", .(subID, response)] #all looks good
+familiarity_check <- d0[current_part == "familiarity-check", .(subID, response)]
+#recognized turkish celebrities:
+# 20156
+# 23312
+# 24326
+# 23836
+
+#duplicates?
+d0[current_part == "feedback", .N, .(feedback, subID)] # the rationale is that if they did the study twice it should have 2 feedbacks
+
+d1 <- d0[subID != 20156 & subID != 23312 & subID != 24326 & subID != 23836 & !is.na(subID),]
+glimpse(d1)
+
+#demographics
+d1[, age := as.numeric(age)]
+dem <- d1[, .(age = mean(age, na.rm = T), gender = unique(gender)), subID]
+
+dem[, .N, gender] 
+
+dem[, .(mean_age = mean(age), sd_age = sd(age))]
+
+```
+
+```{r response distributions/descriptives}
+d1[, `:=`(target_ratio = as.numeric(target_ratio),
+          time_point = as.numeric(time_point),
+          n_toggles = as.numeric(ntoggles))]
+
+# an attempt to discard subjects that consistently selected dumb answers
+#twopointone_summary <- d1[response == "enter" & !is.na(time_point), target_ratio, .(subID, time_point)]
+#twopointone_summary[, .N, .(target_ratio, subID)][N > 5]
+#discard_subs <- twopointone_summary[target_ratio >= 0.85 | target_ratio <= 0.15, .N, subID][N > 10]$subID
+#d1 <- d1[!(subID %in% discard_subs)]
+
+ratio_subj_means <- d1[response == "enter" & !is.na(time_point), .(mean = mean(target_ratio)), .(subID, time_point)]
+
+
+
+ratio_subj_means
+ratio_subj_means[, unique(subID)]
+ratio_desc <- ratio_subj_means[!is.na(time_point), .(mean = mean(mean), sd = sd(mean)), time_point] #aggregate across subjects
+ratio_desc
+
+twopointo <- ggplot(ratio_desc, aes(x = time_point, y = mean)) +
+    geom_line() +
+    geom_point() +
+    ylim(0.2, 0.8) +
+    ylab(label = "target ratio") +
+    xlab(label = "time point") +
+    geom_errorbar(aes(ymin = mean-0.03746181, ymax = mean+0.03746181), width = 0.1)
+    
+twopointo
+ggsave(filename = "../figures/study_2.0_main.png", twopointo, dpi = 300)
+
+lm(formula = mean ~ time_point + (1|subID), ratio_subj_means) |> aov() |> summary()
+
+#distribution of responses THE HISTOGRAM IS WRONG!
+resps <- d1[response=="enter" & !is.na(time_point), .(target_ratio = target_ratio), .(subID, time_point)] 
+
+
+resps[, .N, target_ratio]
+
+hist_targrat <- hist(resps$target_ratio, breaks = 23, plot = FALSE)
+hist(resps$target_ratio, breaks = hist_targrat$breaks)
+
+hist_targrat <- ggplot(resps, aes(x = target_ratio)) +
+  geom_histogram(breaks = hist_targrat$breaks, fill = "gray", color = "black") +
+  labs(title = "Histogram of Target Ratios Selected", x = "Target Ratio", y = "Frequency")
+
+ggsave("../figures/study2_targetratio_hist.png", hist_targrat)
+
+
+#remove outliers (obviously not outliers in the sense that they're rare - because clearly they're not. they're outliers in the sense that they are 2 sds above/below the mean)
+d2 <- left_join(resps, ratio_desc)
+d2[, isOutlier := case_when(
+    target_ratio < mean - 2*sd ~ 1,
+    target_ratio > mean + 2*sd ~ 1
+    )]
+
+d2[, .N, isOutlier]
+
+hist(d2[is.na(isOutlier), target_ratio])
+d2[is.na(isOutlier), mean(target_ratio), time_point]
+
+```
+
+```{r is the task too difficult?}
+d2[, error := abs(.5 - target_ratio)]
+hist(d2$error)
+mean(d2$error)
+```
+
+```{r the probability of giving any ratio as response}
+d2[, .N, time_point] #288
+probs <- d2[, .N, .(target_ratio, time_point)]
+probs[, probability := N/288]
+```
+
+```{r}
+glimpse(d1)
+d1[, target_foil_img := paste(target_img, foil_img, sep = "-")]
+d1[response == "enter" & !is.na(time_point), .(mean_rat = mean(target_ratio)), .(target_id, target_foil_img, time_point)]
+
+tf_plot <- d1[response == "enter" & !is.na(time_point), .(target_ratio = mean(target_ratio), n_responses = .N), .(target_id, target_foil_img, time_point)]
+
+
+rat_by_tarfoi <- ggplot(tf_plot, aes(x = target_id, y = target_ratio, color = factor(target_foil_img), size = n_responses)) + 
+  geom_point() +
+  labs(title = "(A)",
+       x = "target id",
+       y = "target ratio",
+       color = "target-foil pairs", 
+       size = "Number of Responses") +
+  facet_wrap(~ factor(time_point)) +
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, size = 1)) +coord_cartesian(ylim = c(0, 1)) +
+      scale_x_continuous(breaks = d1$target_id)
+
+ggsave("../figures/study2_targfoilpair_timepoints.png", rat_by_tarfoi)
+
+```
+
+```{r aggregate across time points}
+
+tf_plot_2 <- d1[response == "enter" & !is.na(time_point), .(target_ratio = mean(target_ratio), n_responses = .N), .(target_id, target_foil_img)]
+
+rat_by_tarfoi_aggtime <- ggplot(tf_plot, aes(x = target_id, y = target_ratio, color = factor(target_foil_img), size = n_responses)) + 
+  geom_point() +
+  labs(title = "(B)",
+       x = "target id",
+       y = "target ratio",
+       color = "target-foil pairs", 
+       size = "Number of Responses") +
+    coord_cartesian(ylim = c(0, 1))  +
+      scale_x_continuous(breaks = d1$target_id)
+
+ggsave("../figures/study2_targfoilpair.png", rat_by_tarfoi_aggtime)
+
+
+```
+
+```{r}
+d1[, ntoggles := as.numeric(ntoggles)]
+plot <- d1[response == "enter" & !is.na(time_point), .(n_times = .N, target_ratio = mean(target_ratio)), ntoggles]
+
+ggplot(plot, aes(x = ntoggles, y = target_ratio, size = n_times)) + 
+  geom_point() +
+  labs(title = "x",
+       x = "ntoggles",
+       y = "target_ratio",
+       size = "Number of Responses") +
+  theme(
+    panel.border = element_rect(color = "black", fill = NA, size = 1)) +coord_cartesian(ylim = c(0, 1)) +
+      scale_x_continuous(breaks = d1$target_id)
+
+```
+
+Study 2.1
+```{r read data}
+files <- list.files(path = "../data/raw/2.1", pattern = "csv", full.names = T)
+list_dt <- lapply(files, fread)
+length(list_dt) # 30 subjects (28 after excluding two duplicates)
+
+d2_1 <- rbindlist(list_dt, fill=TRUE)
+glimpse(d2_1)
+d2_1[d2_1 == ""] <- NA
+d2_1[,unique(subID)]
+#demographics
+d2_1[, unique(gender)] #all females contain "female" - all males are just case specific
+d2_1[!is.na(gender) & response != "null", gender := ifelse(grepl("female", gender, ignore.case = TRUE), "female", "male")]
+d2_1[!(is.na(gender)) & response != "null", unique(subID), gender][, .N, gender]
+
+d2_1[, age := as.numeric(age)]
+d2_1[, .(mean = mean(age, na.rm = T), sd = sd(age, na.rm=T))]
+```
+
+```{r initial cleaning}
+feedback_training <- d2_1[task == "feedback-training"]
+feedback_training[, response]
+
+feedback_testing <- d2_1[task == "feedback-testing"]
+feedback_testing[, response]
+
+familiarity_check_2 <- d2_1[task == "familiarity-check"]
+familiarity_check_2[, response, subID]
+# Cagatay Ulusoy(actor) Hazal Kaya (actress): 23166
+
+d2_1 <- d2_1[subID != 23166]
+
+# cleaning based on responses
+d2_1[task =="adjust_test" & response == "enter" & (target_ratio < .15 | target_ratio > .85), target_ratio, .(subID)]
+# subjects who selected target ratio less than .15 and more than .85 more than three times
+# 22452 (three times)
+# 24458 (21 times)
+# 24117 (4 times)
+
+d4 <- d2_1[subID != 22452 & subID != 24458 & subID != 24117]
+
+d4[, unique(subID)] # N = 24
+
+#duplicates
+d4[task =="adjust_test" & response == "enter", .N, subID] 
+#23985 is duplicate - the first round will be kept and the other will be discarded. I'll do this outside of R since I can see from the filename the date and time of the session
+```
+
+```{r descriptives etc}
+glimpse(d4)
+d4[, `:=`(target_ratio = as.numeric(target_ratio),
+          time_point = as.numeric(time_point),
+          n_toggles = as.numeric(ntoggles))]
+
+d4[task =="adjust_test" & response == "enter", .(mean = mean(target_ratio)), subID][, .(mean = mean(mean), sd = sd(mean))]
+
+ratio_desc_2 <- d4[task =="adjust_test" & response == "enter", .(mean = mean(target_ratio)), .(subID, time_point)][, .(mean = mean(mean), sd = sd(mean)), time_point]
+
+twopointone <- ggplot(ratio_desc_2, aes(x = time_point, y = mean)) +
+    geom_line() +
+    geom_point() +
+    ylim(0.2, 0.8) +
+    ylab(label = "target ratio") +
+    xlab(label = "time point") +
+    geom_errorbar(aes(ymin = mean-0.01800433, ymax = mean+0.01800433), width = 0.1)
+
+twopointone
+ggsave("../figures/study_2.1_main.png", twopointone, dpi = 300)
+
+resps_1 <- d4[task == "adjust_test" & response == "enter", .(target_ratio = mean(target_ratio)), .(subID, time_point)]
+resps_1
+resps_1_notnaggregated <- d4[task == "adjust_test" & response == "enter", target_ratio, .(subID, time_point)]
+fwrite(resps_1_notnaggregated, "../results/target_ratio_time_point.csv")
+
+lm(target_ratio ~ time_point + (1|subID), resps_1) |> aov() |> summary()
+
+hist(d4[task =="adjust_test" & response == "enter", target_ratio]) # where did our normal distribution go??!?!?!?!?!
+
+
+hist_targrat_1 <- ggplot(resps_1, aes(x = target_ratio)) +
+  geom_histogram(breaks = hist_targrat$breaks, fill = "lightblue", color = "black") +
+  labs(title = "Histogram of Target Ratios Selected", x = "Target Ratio", y = "Frequency") +
+    scale_x_continuous(limits = c(0.2, 0.8))
+
+ggsave("../figures/study2.1_targetratio_hist.png", hist_targrat_1)
+
+```
+
+```{r analyze the distinctiveness ratings}
+d1 #study 2A
+d4 #study 2B
+
+#distinctiveness ratings study 2A
+dist_2a <- d1[task == "Training", response, .(subID, image, block_number, time_point, training_trial_number, target_id, isTarget)]
+dist_2b <- d4[task == "training", response, .(subID, image, block_number, time_point, training_trial_number, target_id, isTarget)] #did not record image ...... *facepalm*
+ 
+glimpse(dist_2a)
+glimpse(dist_2b)
+ 
+dist_2a[, exp := "2A"]
+dist_2b[, exp := "2B"]
+dist_ratings <- rbind(dist_2a, dist_2b)
+
+glimpse(dist_ratings)
+dist_ratings[, `:=` (
+    block_number = as.numeric(block_number),
+    training_trial_number = as.numeric(training_trial_number),
+    target_id = as.factor(target_id),
+    response = as.numeric(response),
+    time_point = as.factor(time_point - 1), #reduce time_point by 1 to avoid confusion
+    isTarget = as.logical(toupper(isTarget))
+)]
+glimpse(dist_ratings)
+
+```
+
+```{r}
+avg_ratings <- dist_ratings[, .(mean_dist = mean(response)), .(subID, isTarget, target_id, time_point, exp)]
+avg_ratings_agg <- avg_ratings[, .(mean_dist = mean(mean_dist)), .(isTarget, target_id, time_point)]
+avg_ratings_agg
+avg_ratings_agg[isTarget == T, mean(mean_dist), .(time_point)]
+
+dist_bytarg <- ggplot(avg_ratings_agg[isTarget == T], aes(x = time_point, y = mean_dist, color = target_id, group = target_id)) +
+  geom_line(size = 1.2) +
+  labs(title = "Mean Distinctiveness Over Time",
+       x = "Time Point",
+       y = "Distinctiveness") +
+  theme_minimal() 
+
+dist_bytarg
+
+dist_ratings_wide <- dcast(data = avg_ratings[isTarget == TRUE], formula = subID + exp ~ target_id + time_point, value.var = "mean_dist", fun.aggregate = mean)
+fwrite(dist_ratings_wide, "../results/dist_ratings_wide.csv")
+
+dist_ratings_wide_tidaggregated <- dcast(data = avg_ratings[isTarget == TRUE], formula = subID + exp ~ time_point, value.var = "mean_dist", fun.aggregate = mean)
+fwrite(dist_ratings_wide_tidaggregated, "../results/dist_ratings_wide_tidaggregated.csv")
+```
+
+distinctiveness as a function of time PER subject
+does this predict their 50-50 morph choice?
+```{r}
+d1 #study 1A
+d4 #study 2B
+
+d1_clean <- d1[task == "Training" | (task == "Testing" & response == "enter"), .(dist = response, target_ratio = target_ratio), .(subID, image, task, block_number, time_point, target_id, isTarget)]
+d1_clean
+#i dont remember if there were any enter responses made prior to any adjusting left in here
+multi_enters <- d1_clean[task == "Testing" & dist == "enter", .(n_enters = .N), .(subID, block_number)][n_enters > 4] #yes
+time_na <- d1_clean[is.na(time_point), .(n_tps = .N), .(subID, block_number)]
+joined <- left_join(multi_enters, time_na)#Noticed that the time point is NA for invalid "enters", just double checking if this is actually the case. n_enters - n_tps should yield 4 (for 4 time points)
+joined[, valid_tps := n_enters - n_tps] #it is 4! ok i can get rid of for when time_point is NA to eliminate those responses
+
+d1_clean <- d1_clean[!(is.na(time_point))]
+d1_clean
+
+d4_clean <- d4[task == "training" | (task == "adjust_test" & response == "enter"), .(dist = response, target_ratio = target_ratio), .(subID, image, task, block_number, time_point, target_id, isTarget)]
+
+d4_clean
+
+#same timepoint check: 
+d4_clean[task == "adjust_test" & dist == "enter", .N, .(subID, block_number)][N > 4] #no worries here!
+
+```
+
+```{r Study 2B}
+d4_clean
+d4_clean[, dist := as.numeric(dist)]
+
+glimpse(d4_clean)
+
+dist_time <- d4_clean[task == "training" & isTarget == "true", .(dist = mean(dist)), .(subID, target_id, time_point)]
+dist_time
+dist_time[, time_point := time_point -1] #do this once to avoid confusion (tp1 is the first testing trial)
+
+dist_time_subj_targ <- ggplot(dist_time, aes(x = time_point, y = dist, color = target_id)) +
+    geom_line() +
+    geom_point() +
+    facet_wrap(~ subID)
+
+targratio_time <- d4_clean[task == "adjust_test", .(target_ratio = target_ratio), .(subID, target_id, time_point)]
+
+dist_targratio <- left_join(dist_time, targratio_time)
+glimpse(dist_targratio)
+dist_targratio[, `:=` (
+    subID = as.numeric(subID),
+    target_id = as.factor(target_id),
+    time_point = as.factor(time_point)
+)]
+
+# by subID
+dist_targratio[, .(dist = mean(dist), target_ratio = mean(target_ratio)), .(subID, time_point)]
+
+#by target
+dist_targratio[, .(dist = mean(dist), target_ratio = mean(target_ratio)), .(target_id, time_point)]
+
+library(lme4)
+lmer(target_ratio ~ dist + (1 | subID) + (1 | target_id), dist_targratio) |> summary()
+
+
+
+dist_targratio_wider <- dcast(dist_targratio, subID + target_id ~ time_point, value.var = c("dist", "target_ratio"))
+dist_targratio_wider[, subID := as.numeric(subID)]
+dist_targratio_wider[, dist_change := case_when(
+    dist_3-dist_1 > 0 ~ "increase",
+    dist_3-dist_1 < 0 ~ "decrease",
+    dist_3-dist_1 == 0 ~ "unchanged")]
+
+dist_targratio_wider[, `:=` (
+    dist_2_1 = dist_2 - dist_1,
+    dist_3_2 = dist_3 - dist_2,
+    dist_3_1 = dist_3 - dist_1,
+    ratio_2_1 = target_ratio_2 - target_ratio_1,
+    ratio_3_2 = target_ratio_3 - target_ratio_2,
+    ratio_3_1 = target_ratio_3 - target_ratio_1
+), .(subID, target_id)]
+
+
+ggplot(dist_targratio_wider, aes(x=dist_targratio_wider$dist_2_1, y=dist_targratio_wider$ratio_2_1)) +
+    geom_point() +
+    geom_smooth(colour = "black", method = "lm") + 
+    theme_classic()
+
+ggplot(dist_targratio_wider, aes(x=dist_targratio_wider$dist_3_2, y=dist_targratio_wider$ratio_3_2)) +
+    geom_point() +
+    geom_smooth(colour = "black", method = "lm") + 
+    theme_classic()
+
+ggplot(dist_targratio_wider, aes(x=dist_targratio_wider$dist_3_1, y=dist_targratio_wider$ratio_3_1, color = subID)) +
+    geom_point() +
+    geom_smooth(colour = "black", method = "lm") + 
+    theme_classic()
+
+library(correlation)
+
+
+```
+
+```{r do the ratios change based on target distinctiveness?}
+#T5 is most distinctive
+target_5 <- d1[response == "enter" & target_id == 5 & !(is.na(time_point)), target_ratio, .(subID, time_point)]
+target_5[, mean(target_ratio), time_point]
+target_5_wide <- dcast(target_5, subID ~ time_point, value.var = "target_ratio")
+fwrite(target_5_wide, "../results/target_5.csv")
+```
+
+
+2.2
+
+
+```{r read data}
+files <- list.files(path = "../data/raw/2.2/", pattern = "csv", full.names = T)
+list_dt <- lapply(files, fread)
+length(list_dt) # 19 subjects #27 as of mar 11
+
+d0 <- rbindlist(list_dt, fill=TRUE)
+glimpse(d0)
+
+d0[, age := as.numeric(age)]
+d0[, unique(gender)]
+d0[, gender := tolower(gender)]
+d0[, gender := case_when(
+    startsWith(gender, "f") ~ "female",
+    startsWith(gender, "m") ~ "male"
+)]
+d0[, unique(gender), subID][, .N, V1] # 16 female, 9 male
+d0[, .(mean = mean(age, na.rm=T), sd = sd(age, na.rm=T))]
+```
+
+Exclusion criteria:
+- Familiar with faces
+- Failed practice multiple times
+- Did ~1-2 toggles every trial
+- Didn't spend time looking at test faces
+```{r initial cleaning}
+d0[task == "feedback-training", .(subID, response)] 
+d0[task == "feedback-testing", .(subID, response)] 
+#24640 said they just clicked on opposite direction - don't know if this mean they just always selected the foil direction?
+familiarity_check <- d0[task == "familiarity-check", .(subID, response)]
+#recognized turkish celebrities:
+#22475 recognized Hande Ercel
+# 24636 recognized hande ercel as well
+
+d0 <- d0[subID != 22475 & subID != 24636]
+
+#duplicates?
+d0[task == "feedback-training", .N, .(task, subID)]
+#the rationale is that if they did the study twice it should have 2 feedbacks
+# 24101 did it twice, removed newer from finder
+# 23226 did it twice
+
+# practice performance
+d0[, image_1_ratio := as.numeric(image_1_ratio),]
+
+d0[task == "adjusting_practice" & response == "enter", .(image_1_ratio = mean(image_1_ratio)), .(subID)][image_1_ratio < .25 | image_1_ratio > .75]
+#   subID image_1_ratio
+#1: 24626     1.0000000
+#2: 23526     0.2166667
+#3: 24595     0.1166667
+#4: 22772     1.0000000
+#5: 23974     0.8000000
+#6: 24176     0.8166667
+
+d0[ task == "adjusting_practice" & response == "enter" & (subID == 24626 | subID == 23526 | subID == 24595 | subID == 22772 | subID == 23974 | subID == 24176), image_1_ratio, subID]
+
+d0 <- d0[subID != 24626 &  subID != 23526 &  subID != 24595 & subID != 22772 & subID != 23974 & subID != 24176]
+
+# number of toggles
+d0[, ntoggles := as.numeric(ntoggles),]
+d0[task == "adjusting_test" & response == "enter", mean(ntoggles), subID]
+# ok this looks fine so far
+# note later (aug 17): removing 24595 for Both choosing extremes and not toggling much. Keeping the rest.
+d0 <- d0[subID != 24595] 
+
+# didn't spend time looking at stuff (doing this manually for now)
+# 24267 didn't spend much looking at faces
+# 23751 same
+#d0 <- d0[subID != 24267 & subID != 23751]
+#glimpse(d0)
+#d0[, unique(subID)]
+#d0[, rt := as.numeric(rt)] 
+#d0[!is.na(rt) & response == " ", rt, subID] |> view()
+```
+
+```{r descriptives}
+glimpse(d0)
+d0[, `:=` (age = as.numeric(age),
+           block_number = as.numeric(block_number),
+           pratice_trial_number = as.numeric(practice_trial_number),
+           testing_trial_number = as.numeric(testing_trial_number),
+           training_trial_number = as.numeric(training_trial_number),
+           time_point = as.factor(time_point),
+           target_ratio = as.numeric(target_ratio),
+           isTarget = as.logical(isTarget),
+           rt = as.numeric(rt))]
+
+d0[, unique(subID)] # aug 17: 22 #sep 1 : 19
+
+#This looks sad
+
+d0[task == "adjusting_test" & response == "enter", target_ratio, .(subID, time_point)]$target_ratio |> hist()
+
+# REMOVE 23151, 23641, 23349, 24267, 23906
+
+d0[task == "adjusting_test" & response == "enter" & (target_ratio != 1 & target_ratio != 0), target_ratio, .(subID, time_point)]$target_ratio |> hist()
+
+d0[task == "adjusting_test" & response == "enter", target_ratio, .(subID, time_point)][, mean(target_ratio), time_point]
+
+d0[task == "adjusting_test" & response == "enter" & (subID != 23151 & subID != 23641 & subID != 23349 & subID != 24267 & subID != 23906), target_ratio, .(subID, time_point)][, .(m = mean(target_ratio), sd = sd(target_ratio)), time_point]
+
+d0[task == "adjusting_test" & response == "enter" & (subID != 23641 & subID != 23349 & subID != 24267 & subID != 24640 & subID != 23906), target_ratio, .(subID, time_point)]$target_ratio |> hist()
+
+d0[task == "adjusting_test" & response == "enter", target_ratio, .(subID, time_point)][target_ratio == 1 | target_ratio == 0, target_ratio, .(subID)]
+
+d1 <- d0[task == "adjusting_test" & response == "enter", target_ratio, .(subID, time_point)]
+lm(target_ratio ~ time_point + (1 | subID), d1) |> aov() |> summary()
+
+ratio_aggregated <- d1[, .(target_ratio = mean(target_ratio)), time_point]
+ratio_aggregated[, time_point := as.numeric(time_point)]
+twopointtwo <- ggplot(ratio_aggregated, aes(x = time_point, y = target_ratio)) +
+    geom_line() +
+    geom_point() +
+    ylim(0.2, 0.8) +
+    ylab(label = "target ratio") +
+    xlab(label = "time point") +
+    geom_errorbar(aes(ymin = target_ratio-0.112056454, ymax = target_ratio+0.112056454), width = 0.1)
+
+twopointtwo
+ggsave("../figures/study_2.2_main.png", twopointtwo, dpi = 300)
+```
+
+```{r adjustment task}
+d0[task == "adjusting_test" & response == "enter" & (target_ratio == 1 | target_ratio == 0), target_ratio, .(subID)][, .N, .(target_ratio, subID)]
+d0 <- d0[subID != 23151 & subID != 23641 & subID != 23349 & subID != 24267 & subID != 23906]
+study_2c <- d0
+d1 <- d0[response == "enter" & task == "adjusting_test", target_ratio, .(subID, time_point)]
+d1[, .(mean = mean(target_ratio), sd = sd(target_ratio)), time_point]
+fwrite(d1, "../results/study2.3_adjustmenttask.csv")
+```
+
+```{r attractiveness ratings}
+d2 <- d0[task == "training", .(att = as.numeric(response)), .(subID, time_point, target_id)]
+d3 <- d2[, .(mean = mean(att), sd = sd(att)), .(subID, time_point, target_id)]
+wide_targid <- dcast(d3, subID ~ time_point + target_id, value.var = c("mean", "sd"))
+fwrite(wide_targid, "../results/study2.3_att_bytargid.csv")
+```
+
+2.3
+```{r}
+files <- list.files(path = "../data/raw/2.3/", pattern = "csv", full.names = T)
+list_dt <- lapply(files, fread)
+length(list_dt) # 11
+
+d0 <- rbindlist(list_dt, fill=TRUE)
+glimpse(d0)
+```
+
+```{r}
+d0[task == "familiarity-check", .(subID, response)]
+d0[task == "feedback-testing", .(subID, response)]
+
+d1 <- d0[task == "adjusting_test" & response =="enter", target_ratio, .(subID, time_point)]
+glimpse(d1)
+d1[, `:=` (
+    subID = as.numeric(subID),
+    time_point = as.factor (time_point),
+    target_ratio = as.numeric(target_ratio)
+)]
+fwrite(d1, "../results/study2.4_targetratios.csv")
+
+d1[, mean(target_ratio), .(subID, time_point)][, .(target_ratio = mean(V1), sd = sd(V1)), .(time_point, subID)]
+
+lm(target_ratio ~ time_point + (1|subID), d1) |> aov() |> summary()
+
+ratio_aggregated_twothree <- d1[, .(target_ratio = mean(target_ratio)), .(time_point)]
+ratio_aggregated_twothree[, time_point := as.numeric(time_point)]
+
+twopointthree <- ggplot(ratio_aggregated_twothree, aes(x = time_point, y = target_ratio)) +
+    geom_line() +
+    geom_point() +
+    ylim(0.2, 0.8) +
+    ylab(label = "target ratio") +
+    xlab(label = "time point") +
+    geom_errorbar(aes(ymin = target_ratio-0.14173245, ymax = target_ratio+0.14173245), width = 0.1)
+
+twopointthree
+ggsave("../figures/study_2.3_main.png", twopointthree, dpi = 300)
+```
+
+2.4 2AFC
+
+```{r}
+files <- list.files(path = "../data/raw/2.4/", pattern = "csv", full.names = T)
+list_dt <- lapply(files, fread)
+length(list_dt) #21 
+
+d0 <- rbindlist(list_dt, fill=TRUE)
+glimpse(d0)
+
+d0[task == "familiarity-check", .(subID, response)]
+#22646 familiar
+d1 <- d0[subID != 22646]
+
+d1[task == "adjusting_test" & (response=="arrowleft" | response=="arrowright") & as.numeric(rt) < 200, .N, .(subID)]
+#24966 342
+#23910 195
+#24480 84
+#24034 60
+d2 <- d1[subID != 24966 & subID != 23910 & subID != 24480 & subID != 24034]
+study_2d_2afc <- d2
+d2[, .(age = mean(age)), .(subID)][, .(m = mean(age), sd = sd(age))]
+d2[, tolower(unique(gender)), subID]
+```
+
+```{r}
+d2_test <- d2[task == "adjusting_test"]
+glimpse(d2_test)
+d2_test[, `:=` (
+    time_point = as.factor(time_point),
+    target_ratio = as.factor(target_ratio),
+    more_target = as.numeric(more_target)
+)]
+
+d2_agg <- d2_test[, .(target_prop = mean(target_prop)), .(time_point, target_ratio)]
+
+twoAFC_data <- ggplot(d2_agg, mapping = aes(x = target_ratio, y = target_prop, color = time_point, group = time_point)) +
+    geom_point() +
+    geom_line() +
+    xlab(label = "target ratio") +
+    ylab(label = "proportion of reporting 'more target'") +
+    labs(title = "Proportion of reporting 'more target' by target ratio and time point")
+twoAFC_data
+ggsave(filename = "../figures/2AFC_data.png", twoAFC_data)
+
+```
+
+Study 1D (2.5)
+Discards were done during in-person data collection, the data here are the keeps.
+
+```{r}
+files <- list.files(path = "../data/raw/2.5/", pattern = "csv", full.names = T)
+list_dt <- lapply(files, fread)
+length(list_dt) #63
+
+d0 <- rbindlist(list_dt, fill=TRUE)
+glimpse(d0)
+length(d0[!is.na(subID),unique(subID)])
+extremes <- d0[task == "adjusting_test" & response == "enter" & (target_ratio <= .05 | target_ratio >= .95), target_ratio, subID][, .N, subID][N >= 10]$subID
+d1 <- d0[!(subID %in% extremes)]
+study_2d_adj <- d1
+fwrite(d1, "../data/clean/study2d_alldata.csv")
+#demographics
+d1[!is.na(subID), .(m = mean(as.numeric(age)), sd = sd(age))]
+d1[!is.na(subID), .(gender = tolower(unique(gender))), subID][grepl("f", gender), .N]
+
+```
+
+```{r}
+d2 <- d1[task == "adjusting_test"]
+agg_data2.5 <- d2[response == "enter", target_ratio, .(subID, target_id, time_point)]
+agg_data2.5[, `:=` (
+    target_id = as.factor(target_id),
+    time_point = as.factor(time_point),
+    target_ratio = as.numeric(target_ratio)
+)]
+agg_data2.5[target_ratio <= 0.05 | target_ratio >= 0.95, target_ratio, subID][, .N, subID]
+
+lmer(target_ratio ~ time_point + (1 | target_id) + (1 | subID), agg_data2.5) |> summary()
+
+fwrite(agg_data2.5, "../data/clean/study2d_data.csv")
+agg_data2.5[, .(m = mean(target_ratio), sd = sd(target_ratio)), .(subID, time_point)][, .(mean(m), mean(sd)), time_point]
+agg_data2.5[, mean(target_ratio), .(subID, target_id)][, mean(V1), target_id]
+
+study2d_wide <- dcast(agg_data2.5, subID ~ target_id + time_point, value.var = "target_ratio")
+fwrite(study2d_wide, "../data/clean/study2d_widedata.csv")
+```
+
+```{r}
+training <- d1[task == "training"]
+training[, `:=` (
+    response = as.numeric(response),
+    time_point = as.factor(time_point),
+    target_id = as.factor(target_id)
+)]
+#attractiveness ratings consistency: sample from non-targets
+training_nontarget <- training[isTarget == "false", .(response = sample(response, 4)), .(subID, time_point, target_id)][, isTarget := "false"]
+training_nontarget[, attvar := sd(response), .(subID, time_point)]
+training_target <- training[isTarget == "true", .(response), .(subID, time_point, target_id)][, isTarget := "true"]
+training_target[, target_sd := sd(response), .(subID, time_point, target_id)]
+training_target[, attvar := mean(target_sd), .(subID, time_point)]
+training_sampled <- rbind(training_target, training_nontarget, fill = T)
+
+attvar_data <- training_sampled[, .(att_sd = mean(attvar)), .(subID, time_point, isTarget)]
+attvar_data[, mean(att_sd), .(time_point, isTarget)]
+
+study2d_attvar_data_wide <- dcast(attvar_data, subID ~ isTarget + time_point, value.var = "att_sd", fun.aggregate = mean)
+fwrite(study2d_attvar_data_wide, "../data/clean/study2d_trainingwidedata.csv")
+
+```
+
+```{r aggregate attractiveness}
+#Study 1C + 1D (2AFC + adjustment)
+study_2c #14
+study_2d_2afc #16
+study_2d_adj #58
+
+s2c_tr <- study_2c[task == "training", response, .(subID, isTarget, time_point, target_id)]
+s2d_2afc_tr <- study_2d_2afc[task == "training", response, .(subID, isTarget, time_point, target_id)]
+s2d_adj_tr <- study_2d_adj[task == "training", response, .(subID, isTarget, time_point, target_id)]
+
+#s2c:
+s2c_tr[, `:=` (
+    response = as.numeric(response),
+    target_id = as.factor(target_id)
+)]
+training_nontarget <- s2c_tr[isTarget == FALSE, .(response = sample(response, 4)), .(subID, time_point, target_id)][, isTarget := "false"]
+training_nontarget[, attvar := sd(response), .(subID, time_point)]
+training_target <- s2c_tr[isTarget == TRUE, .(response), .(subID, time_point, target_id)][, isTarget := "true"]
+training_target[, target_sd := sd(response), .(subID, time_point, target_id)]
+training_target[, attvar := mean(target_sd), .(subID, time_point)]
+study_2c_training_sampled <- rbind(training_target, training_nontarget, fill = T)
+study_2c_training_sampled[, study := "study_2c"]
+
+#s2d_2afc
+s2d_2afc_tr[, `:=` (
+    response = as.numeric(response),
+    target_id = as.factor(target_id)
+)]
+training_nontarget <- s2d_2afc_tr[isTarget == "false", .(response = sample(response, 4)), .(subID, time_point, target_id)][, isTarget := "false"]
+training_nontarget[, attvar := sd(response), .(subID, time_point)]
+training_target <- s2d_2afc_tr[isTarget == "true", .(response), .(subID, time_point, target_id)][, isTarget := "true"]
+training_target[, target_sd := sd(response), .(subID, time_point, target_id)]
+training_target[, attvar := mean(target_sd), .(subID, time_point)]
+study_2d_2afc_training_sampled <- rbind(training_target, training_nontarget, fill = T)
+study_2d_2afc_training_sampled[, study := "study_2d_2afc"]
+
+#s2d_adj
+s2d_adj_tr[, `:=` (
+    response = as.numeric(response),
+    target_id = as.factor(target_id)
+)]
+training_nontarget <- s2d_adj_tr[isTarget == "false", .(response = sample(response, 4)), .(subID, time_point, target_id)][, isTarget := "false"]
+training_nontarget[, attvar := sd(response), .(subID, time_point)]
+training_target <- s2d_adj_tr[isTarget == "true", .(response), .(subID, time_point, target_id)][, isTarget := "true"]
+training_target[, target_sd := sd(response), .(subID, time_point, target_id)]
+training_target[, attvar := mean(target_sd), .(subID, time_point)]
+study_2d_adj_training_sampled <- rbind(training_target, training_nontarget, fill = T)
+study_2d_adj_training_sampled[, study := "study_2d_adj"]
+
+study2_attvardata <- rbind(study_2c_training_sampled, study_2d_2afc_training_sampled, study_2d_adj_training_sampled)
+study2_attvardata_wide <- dcast(study2_attvardata, subID + study ~ time_point + isTarget, value.var = "attvar", fun.aggregate = mean)
+
+fwrite(study2_attvardata_wide, "../data/clean/study2_trainingwidedata.csv")
+```
+
+
